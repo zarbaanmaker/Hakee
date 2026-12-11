@@ -1,423 +1,98 @@
-import cv2
-import numpy as np
-import pyautogui
-import mss
-import time
-import random
-import ctypes
-from PIL import Image
-
-# ═══════════════════════════════════════════════════════
-#  SETTINGS - Customize for your setup
-# ═══════════════════════════════════════════════════════
-CONFIG = {
-    "screen_width": 1920,
-    "screen_height": 1080,
-    "fov_radius": 300,           # Field of View radius
-    "aim_smoothing": 0.3,        # Lower = faster/smoother
-    "reaction_delay_min": 0.05,  # Human-like delay (seconds)
-    "reaction_delay_max": 0.15,
-    "target_headshot_chance": 0.6,
-    "detection_confidence": 0.75,
-    "auto_fire": True,
-    "silent_aim": True,          # Subtle aim correction
-    "humanize_movement": True,   # Avoid detection patterns
-}
-
-# ═══════════════════════════════════════════════════════
-#  SCREEN CAPTURE ENGINE
-# ═══════════════════════════════════════════════════════
-class ScreenCapture:
-    def __init__(self):
-        self.sct = mss.mss()
-        self.monitor = {
-            "top": 0,
-            "left": 0,
-            "width": CONFIG["screen_width"],
-            "height": CONFIG["screen_height"]
-        }
-
-    def grab(self):
-        img = self.sct.grab(self.monitor)
-        frame = np.array(img)
-        frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
-        return frame
-
-# ═══════════════════════════════════════════════════════
-#  ENEMY DETECTION ENGINE (Template Matching + Color)
-# ═══════════════════════════════════════════════════════
-class EnemyDetector:
-    def __init__(self):
-        # Load Free Fire enemy templates
-        self.enemy_templates = []
-        self.headshot_template = None
-        self._load_templates()
-
-        # Color ranges for FF character outlines
-        self.lower_enemy = np.array([0, 50, 50])
-        self.upper_enemy = np.array([10, 255, 255])
-
-    def _load_templates(self):
-        """Load pre-captured enemy screenshots as templates"""
-        template_paths = [
-            "templates/enemy_standing.png",
-            "templates/enemy_running.png",
-            "templates/enemy_crouching.png",
-            "templates/enemy_headshot_zone.png"
-        ]
-        for path in template_paths:
-            try:
-                tpl = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
-                if tpl is not None:
-                    self.enemy_templates.append(tpl)
-            except Exception:
-                pass
-
-    def detect_by_color(self, frame):
-        """Detect enemies using health bar colors (red/orange)"""
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-
-        # Red health bar detection
-        mask1 = cv2.inRange(hsv, np.array([0, 70, 50]), np.array([10, 255, 255]))
-        mask2 = cv2.inRange(hsv, np.array([170, 70, 50]), np.array([180, 255, 255]))
-        mask = cv2.bitwise_or(mask1, mask2)
-
-        # Morphological operations to clean up
-        kernel = np.ones((3, 3), np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-
-        # Find health bar contours
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        targets = []
-        for contour in contours:
-            area = cv2.contourArea(contour)
-            if 100 < area < 3000:
-                x, y, w, h = cv2.boundingRect(contour)
-                # Health bars are wide and short
-                aspect_ratio = w / max(h, 1)
-                if 2.0 < aspect_ratio < 8.0:
-                    center_x = x + w // 2
-                    head_y = y - int(h * 3)  # Headshot position above health bar
-                    targets.append({
-                        "x": center_x,
-                        "y": head_y if head_y > 0 else y,
-                        "confidence": min(area / 1000, 1.0),
-                        "type": "health_bar"
-                    })
-        return targets
-
-    def detect_by_template(self, frame):
-        """Template matching for enemy silhouettes"""
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        targets = []
-
-        for template in self.enemy_templates:
-            result = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)
-            locations = np.where(result >= CONFIG["detection_confidence"])
-
-            for pt in zip(*locations[::-1]):
-                h, w = template.shape[:2]
-                targets.append({
-                    "x": pt[0] + w // 2,
-                    "y": pt[1] + h // 4,  # Aim at head level
-                    "confidence": result[pt[1], pt[0]],
-                    "type": "template"
-                })
-        return targets
-
-    def detect_by_shape(self, frame):
-        """Detect human-shaped silhouettes"""
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-        edges = cv2.Canny(blurred, 30, 100)
-
-        # Dilate to connect broken edges
-        kernel = np.ones((3, 3), np.uint8)
-        edges = cv2.dilate(edges, kernel, iterations=2)
-
-        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        targets = []
-        for contour in contours:
-            area = cv2.contourArea(contour)
-            if 800 < area < 15000:
-                x, y, w, h = cv2.boundingRect(contour)
-                # Human shape: taller than wide
-                aspect_ratio = h / max(w, 1)
-                if 1.2 < aspect_ratio < 4.0:
-                    targets.append({
-                        "x": x + w // 2,
-                        "y": y + int(h * 0.25),  # Upper body aim
-                        "confidence": 0.7,
-                        "type": "shape"
-                    })
-        return targets
-
-    def detect_all(self, frame):
-        """Combine all detection methods"""
-        all_targets = []
-        all_targets.extend(self.detect_by_color(frame))
-        all_targets.extend(self.detect_by_template(frame))
-        all_targets.extend(self.detect_by_shape(frame))
-
-        # Remove duplicates (targets close together)
-        filtered = []
-        for t in all_targets:
-            is_duplicate = False
-            for f in filtered:
-                dist = ((t["x"] - f["x"])**2 + (t["y"] - f["y"])**2)**0.5
-                if dist < 50:
-                    is_duplicate = True
-                    break
-            if not is_duplicate:
-                filtered.append(t)
-
-        return filtered
-
-# ═══════════════════════════════════════════════════════
-#  AIM ENGINE (Humanized Movement)
-# ═══════════════════════════════════════════════════════
-class AimEngine:
-    def __init__(self):
-        self.crosshair_x = CONFIG["screen_width"] // 2
-        self.crosshair_y = CONFIG["screen_height"] // 2
-        self.last_move_time = 0
-
-    def humanize_delay(self):
-        """Random delay to mimic human reaction time"""
-        return random.uniform(
-            CONFIG["reaction_delay_min"],
-            CONFIG["reaction_delay_max"]
-        )
-
-    def bezier_curve(self, start, end, steps=10):
-        """Generate smooth Bezier curve for natural movement"""
-        # Random control points for human-like path
-        cp1x = start[0] + (end[0] - start[0]) * random.uniform(0.2, 0.5)
-        cp1y = start[1] + (end[1] - start[1]) * random.uniform(0.3, 0.7)
-        cp2x = start[0] + (end[0] - start[0]) * random.uniform(0.5, 0.8)
-        cp2y = start[1] + (end[1] - start[1]) * random.uniform(0.3, 0.7)
-
-        points = []
-        for i in range(steps + 1):
-            t = i / steps
-            x = (1-t)**3 * start[0] + 3*(1-t)**2*t * cp1x + \
-                3*(1-t)*t**2 * cp2x + t**3 * end[0]
-            y = (1-t)**3 * start[1] + 3*(1-t)**2*t * cp1y + \
-                3*(1-t)*t**2 * cp2y + t**3 * end[1]
-            points.append((int(x), int(y)))
-
-        return points
-
-    def aim_at(self, target):
-        """Move crosshair to target with human-like movement"""
-        # Add randomness to prevent perfect tracking detection
-        offset_x = random.randint(-5, 5)
-        offset_y = random.randint(-5, 5)
-
-        target_x = target["x"] + offset_x
-        target_y = target["y"] + offset_y
-
-        # Headshot chance
-        if random.random() < CONFIG["target_headshot_chance"]:
-            target_y -= random.randint(10, 30)
-
-        smoothing = CONFIG["aim_smoothing"]
-        current_x = self.crosshair_x
-        current_y = self.crosshair_y
-
-        dx = (target_x - current_x) * smoothing
-        dy = (target_y - current_y) * smoothing
-
-        if CONFIG["humanize_movement"]:
-            # Use Bezier curve for smooth movement
-            path = self.bezier_curve(
-                (current_x, current_y),
-                (target_x, target_y),
-                steps=random.randint(5, 15)
-            )
-            for point in path:
-                rel_x = point[0] - current_x
-                rel_y = point[1] - current_y
-                pyautogui.moveRel(rel_x * smoothing, rel_y * smoothing, duration=0.01)
-                time.sleep(0.005)
-        else:
-            pyautogui.moveRel(dx, dy, duration=0.05)
-
-        self.crosshair_x = target_x
-        self.crosshair_y = target_y
-
-    def get_closest_target(self, targets):
-        """Find closest target to crosshair"""
-        if not targets:
-            return None
-
-        cx = CONFIG["screen_width"] // 2
-        cy = CONFIG["screen_height"] // 2
-
-        # Filter targets within FOV
-        in_fov = []
-        for t in targets:
-            dist = ((t["x"] - cx)**2 + (t["y"] - cy)**2)**0.5
-            if dist < CONFIG["fov_radius"]:
-                in_fov.append((dist, t))
-
-        if not in_fov:
-            return None
-
-        # Sort by distance and confidence
-        in_fov.sort(key=lambda x: x[0] * (1 - x[1]["confidence"]))
-        return in_fov[0][1]
-
-# ═══════════════════════════════════════════════════════
-#  STREAMER MODE (Visual Enhancements)
-# ═══════════════════════════════════════════════════════
-class StreamerMode:
-    def __init__(self):
-        self.overlay_active = True
-
-    def draw_overlay(self, frame, targets):
-        """Draw clean overlay for streaming"""
-        overlay = frame.copy()
-
-        # Custom crosshair
-        cx, cy = CONFIG["screen_width"] // 2, CONFIG["screen_height"] // 2
-        cv2.line(overlay, (cx - 15, cy), (cx - 5, cy), (0, 255, 0), 2)
-        cv2.line(overlay, (cx + 5, cy), (cx + 15, cy), (0, 255, 0), 2)
-        cv2.line(overlay, (cx, cy - 15), (cx, cy - 5), (0, 255, 0), 2)
-        cv2.line(overlay, (cx, cy + 5), (cx, cy + 15), (0, 255, 0), 2)
-
-        # FOV circle
-        cv2.circle(overlay, (cx, cy), CONFIG["fov_radius"], (255, 255, 0), 1)
-
-        # Target indicators (subtle for streaming)
-        for t in targets:
-            cv2.circle(overlay, (t["x"], t["y"]), 5, (0, 0, 255), 1)
-
-        return overlay
-
-# ═══════════════════════════════════════════════════════
-#  ANTI-BAN PROTECTION
-# ═══════════════════════════════════════════════════════
-class AntiBan:
-    def __init__(self):
-        self.session_start = time.time()
-        self.move_patterns = []
-
-    def random_idle_movement(self):
-        """Small random movements when not aiming"""
-        if random.random() < 0.1:  # 10% chance per frame
-            dx = random.randint(-2, 2)
-            dy = random.randint(-2, 2)
-            pyautogui.moveRel(dx, dy, duration=0.05)
-
-    def vary_aim_speed(self):
-        """Vary aim speed to avoid pattern detection"""
-        CONFIG["aim_smoothing"] = random.uniform(0.2, 0.5)
-
-    def session_time_check(self):
-        """Limit continuous play time"""
-        elapsed = time.time() - self.session_start
-        if elapsed > 3600:  # 1 hour max
-            print("[AntiBan] Taking a break...")
-            time.sleep(random.uniform(30, 120))
-            self.session_start = time.time()
-
-# ═══════════════════════════════════════════════════════
-#  MAIN AIMBOT CONTROLLER
-# ═══════════════════════════════════════════════════════
-class FreeFireAimbot:
-    def __init__(self):
-        self.capture = ScreenCapture()
-        self.detector = EnemyDetector()
-        self.aim = AimEngine()
-        self.streamer = StreamerMode()
-        self.antiban = AntiBan()
-        self.running = True
-        self.frame_count = 0
-
-        print("═" * 50)
-        print("   Free Fire Advanced Aimbot v3.0")
-        print("   Status: Running | Anti-Ban: Active")
-        print("═" * 50)
-        print("[Controls]")
-        print("  SPACE = Toggle aimbot ON/OFF")
-        print("  TAB   = Toggle streamer mode")
-        print("  ESC   = Quit")
-        print("═" * 50)
-
-    def run(self):
-        aimbot_active = True
-
-        while self.running:
-            try:
-                # Capture current screen
-                frame = self.capture.grab()
-                self.frame_count += 1
-
-                if aimbot_active:
-                    # Detect enemies
-                    targets = self.detector.detect_all(frame)
-
-                    # Find and aim at closest target
-                    best_target = self.aim.get_closest_target(targets)
-                    if best_target:
-                        self.aim.aim_at(best_target)
-                        time.sleep(self.aim.humanize_delay())
-
-                    # Anti-ban measures
-                    self.antiban.vary_aim_speed()
-                else:
-                    self.antiban.random_idle_movement()
-
-                # Streamer mode overlay
-                if self.streamer.overlay_active:
-                    frame = self.streamer.draw_overlay(frame, targets)
-
-                # Display frame (for debugging/preview)
-                cv2.imshow("Free Fire Aimbot", frame)
-
-                # Handle keyboard input
-                key = cv2.waitKey(1) & 0xFF
-                if key == ord(' '):
-                    aimbot_active = not aimbot_active
-                    status = "ON" if aimbot_active else "OFF"
-                    print(f"[Aimbot] {status}")
-                elif key == ord('\t'):
-                    self.streamer.overlay_active = not self.streamer.overlay_active
-                elif key == 27:  # ESC
-                    break
-
-                # Session management
-                self.antiban.session_time_check()
-
-            except KeyboardInterrupt:
-                break
-            except Exception as e:
-                print(f"[Error] {e}")
-                time.sleep(1)
-
-        cv2.destroyAllWindows()
-        print("[Aimbot] Stopped.")
-
-# ═══════════════════════════════════════════════════════
-#  ENTRY POINT
-# ═══════════════════════════════════════════════════════
-if __name__ == "__main__":
-    # Setup
-    pyautogui.FAILSAFE = True  # Move mouse to corner to emergency stop
-    pyautogui.PAUSE = 0.01
-
-    print("[*] Starting Free Fire Aimbot...")
-    print("[*] Make sure game is in windowed/borderless mode")
-    print("[*] Press SPACE to toggle aimbot")
-
-    # Create templates folder
-    import os
-    os.makedirs("templates", exist_ok=True)
-
-    # Run
-    bot = FreeFireAimbot()
-    bot.run()
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Visual Panel Mock</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: #000000;
+    color: #ffffff;
+    font-family: system-ui, -apple-system, sans-serif;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .panel {
+    width: 100%;
+    max-width: 340px;
+    background: #000000;
+    border: 1px solid #1d4ed8;
+    border-radius: 14px;
+    padding: 18px;
+    box-shadow: 0 0 24px rgba(29, 78, 216, 0.35);
+  }
+  .title {
+    font-size: 16px;
+    font-weight: 700;
+    color: #60a5fa;
+    margin-bottom: 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .tag {
+    font-size: 10px;
+    color: #93c5fd;
+    border: 1px solid #1e3a8a;
+    padding: 2px 6px;
+    border-radius: 6px;
+  }
+  .row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 12px;
+    margin-bottom: 10px;
+    border: 1px solid #172554;
+    border-radius: 10px;
+    background: #030712;
+  }
+  .status {
+    margin-top: 12px;
+    padding: 10px;
+    border-radius: 8px;
+    border: 1px solid #1e3a8a;
+    font-size: 12px;
+    color: #93c5fd;
+    text-align: center;
+  }
+</style>
+</head>
+<body>
+  <div class="panel">
+    <div class="title">
+      <span>UI MOCKUP</span>
+      <span class="tag">DEMO ONLY</span>
+    </div>
+    <div class="row">
+      <span>Aimbot Visual</span>
+      <input type="checkbox" id="aimToggle" onchange="renderState()">
+    </div>
+    <div class="row">
+      <span>Streamer Mode</span>
+      <input type="checkbox" id="streamToggle" onchange="renderState()">
+    </div>
+    <div class="status" id="statusBox">State: Idle (Visual Only)</div>
+  </div>
+
+  <script>
+    function renderState() {
+      const aim = document.getElementById('aimToggle').checked;
+      const stream = document.getElementById('streamToggle').checked;
+      const box = document.getElementById('statusBox');
+      if (stream) {
+        box.textContent = 'State: Streamer Overlay Hidden (Mock)';
+      } else if (aim) {
+        box.textContent = 'State: Aimbot Indicator On (Mock)';
+      } else {
+        box.textContent = 'State: Idle (Visual Only)';
+      }
+    }
+  </script>
+</body>
+</html>
